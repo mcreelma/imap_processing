@@ -22,6 +22,7 @@ from imap_processing.hi.utils import (
     iter_qualified_events_by_config,
     parse_sensor_number,
 )
+from imap_processing.quality_flags import ImapHiL1bDeEventFlags
 from imap_processing.spice.geometry import (
     SpiceFrame,
     frame_transform,
@@ -129,7 +130,8 @@ def generate_pset_dataset(
     else:
         logger.info(f"Pointing gain state matches gain_config_id={gain_config_id}")
         # The calibration_prod coordinate holds the matched gain_config_id's
-        # calibration products only.
+        # calibration products. CalibrationProductConfig validation requires
+        # every gain_config_id to define the same calibration products.
         gain_config_df = config_df.loc[gain_config_id]
         cal_prod_numbers = np.sort(
             gain_config_df.index.unique(level="calibration_prod").values
@@ -448,6 +450,9 @@ def pset_counts(
     """
     Bin direct events into PSET spin-bins.
 
+    Direct events outside of goodtimes, or flagged as occurring during the ESA
+    flyback in the L1B "quality_flag", are excluded.
+
     Parameters
     ----------
     pset_coords : dict[str, xarray.DataArray]
@@ -500,7 +505,8 @@ def pset_counts(
         de_ds.nominal_bin.values,
         goodtimes_ds,
     )
-    de_ds = de_ds.isel(event_met=goodtimes_mask)
+    flyback_mask = (de_ds["quality_flag"].values & ImapHiL1bDeEventFlags.FLYBACK) != 0
+    de_ds = de_ds.isel(event_met=goodtimes_mask & ~flyback_mask)
 
     # Get esa_energy_step for each event (recorded per packet, use ccsds_index)
     esa_energy_steps = l1b_de_dataset["esa_energy_step"].data[de_ds["ccsds_index"].data]
@@ -745,10 +751,9 @@ def pset_backgrounds(
     # Config now has dims: (calibration_prod, background_index, esa_energy_step)
     config_ds = background_config_df.to_xarray()
 
-    # Backgrounds are independent of gain configuration, so the background
-    # config may define more calibration products than this PSET (which holds
-    # only its matched gain configuration's products). Require every PSET
-    # calibration product to be present, then select just those.
+    # Backgrounds are independent of gain configuration and are keyed only by
+    # calibration_prod. Require every PSET calibration product to be present
+    # in the background config, then select just those.
     pset_cal_prods = pset_coords["calibration_prod"].values
     missing_cal_prods = np.setdiff1d(pset_cal_prods, config_ds["calibration_prod"])
     if missing_cal_prods.size > 0:
@@ -906,8 +911,6 @@ def pset_exposure(
         spin_phases = spin_phases[good_mask]
         clock_tick_weights = clock_tick_weights[good_mask]
 
-        # TODO: Account for flyback time. See alg doc section 2.3.5
-
         # Bin exposure times into spin-phase bins
         new_exposure_times, _ = np.histogram(
             spin_phases, bins=SPIN_PHASE_BIN_EDGES, weights=clock_tick_weights
@@ -951,7 +954,7 @@ def find_last_de_packet_data(l1b_dataset: xr.Dataset) -> xr.Dataset:
     # indices of those changes to identify the last packet in each set. We
     # also need to add the final packet index and assume an energy step change
     # occurs after the final packet.
-    last_esa_packet_idx = np.append(
+    last_esa_packet_idx: np.ndarray = np.append(
         np.flatnonzero((np.diff(esa_step) != 0) | (np.diff(esa_energy_step) != 0)),
         len(esa_step) - 1,
     )
@@ -982,7 +985,9 @@ def get_de_clock_ticks_for_esa_step(
     creation time (`ccsds_met`) and generate an array of clock tick MET times
     for the period covered by the previous 8-spin group and an array of weights
     that represent the fraction of each clock tick that occurred in the 8-spin
-    group.
+    group. The first `HiConstants.N_FLYBACK_TICKS` clock ticks of the group are
+    excluded because the ESA voltages are still settling (flyback). See IMAP-Hi
+    Algorithm Document Section 2.3.5.
 
     Parameters
     ----------
@@ -1008,7 +1013,7 @@ def get_de_clock_ticks_for_esa_step(
     # greater than the spin start time it ended on. Theotretically, adding
     # one second should be sufficeint, but in practice, with flight data, adding
     # two seconds was found to be necessary.
-    end_time_ind = np.flatnonzero(ccsds_met + 2 >= spin_start_mets).max()
+    end_time_ind: int = np.flatnonzero(ccsds_met + 2 >= spin_start_mets).max()
 
     # If the minimum absolute difference is greater than 1/2 the spin-phase
     # we have a problem.
@@ -1045,7 +1050,10 @@ def get_de_clock_ticks_for_esa_step(
     clock_tick_weights[-1] = (
         spin_start_mets[end_time_ind] - clock_tick_mets[-1]
     ) / HiConstants.DE_CLOCK_TICK_S
-    return clock_tick_mets, clock_tick_weights
+    return (
+        clock_tick_mets[HiConstants.N_FLYBACK_TICKS :],
+        clock_tick_weights[HiConstants.N_FLYBACK_TICKS :],
+    )
 
 
 def good_time_and_phase_mask(

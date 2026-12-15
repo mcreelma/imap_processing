@@ -143,6 +143,16 @@ class SWAPIFlags(
     SCEM_V_ST = 2**12  # bit 12
     SCEM_I_ST = 2**13  # bit 13
     SCEM_INT_ST = 2**14  # bit 14
+    PCEM_RATE_MITIGATION_ST = (
+        2**15
+    )  # bit 15: PCEM voltage dipping mode is active, so CEM voltage
+    # is lowered to protect CEM from high counts
+    SCEM_RATE_MITIGATION_ST = (
+        2**16
+    )  # bit 16: SCEM voltage dipping mode is active, so CEM voltage
+    # is lowered to protect CEM from high counts
+    MACRO_RUNNING = 2**17  # bit 17: Gain Test macro is running, so CEM voltages
+    # are varying and not optimized
 
 
 class GLOWSL1bFlags(FlagNameMixin):
@@ -176,3 +186,23 @@ class ImapHiL1bDeFlags(FlagNameMixin):
     BAD_DETECTOR_VOLTAGE = (
         2**3
     )  # bit 3, detector HV deviated from the pointing's reference voltages
+
+
+class ImapHiL1bDeEventFlags(FlagNameMixin):
+    """IMAP Hi L1B Direct Event per-event quality flags."""
+
+    NONE = CommonFlags.NONE
+    FLYBACK = 2**0  # bit 0, event occurred during the ESA voltage flyback
+
+
+class ImapCodiceL1aFlags(FlagNameMixin):
+    """IMAP CoDICE quality flags for gain test and MCP operation."""
+
+    NONE = CommonFlags.NONE
+    GAIN_TEST = 2**0  # bit 0, Gain test in progress
+    MCP_CURRENT = 2**1  # bit 1, MCP current mitigation was active. Not implemented yet.
+    # Skip bit 2 because it's already used for PRELIMINARY_MAG in L3.
+    MISSING_HK = 2**3  # Bit 3, HK data is missing for this event.
+    NO_RTS_DATA = 2**4  # Bit 4, No RTS data for this event.
+    # RTS packets are only created when there is an RTS running so we do
+    # Not expect to have RTS data for every event.

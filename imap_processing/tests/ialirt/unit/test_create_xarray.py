@@ -4,6 +4,7 @@ from decimal import Decimal
 
 import numpy as np
 import numpy.testing as npt
+import xarray as xr
 
 from imap_processing.cdf.utils import write_cdf
 from imap_processing.ialirt.utils.constants import HI_IALIRT_SPIN_ANGLE, swe_energy
@@ -62,12 +63,18 @@ def test_create_dataset():
             "time_utc": "2025-06-20T08:00:00",
             "ttj2000ns": 803692869184000000,
             "hit_epoch": 803692869184000000,
-            "hit_e_a_side_low_en": Decimal("0.0"),
+            "hit_e_a_side_300_400_kev": Decimal("0.0"),
+            "hit_e_a_side_400_800_kev": Decimal("0.0"),
+            "hit_e_a_side_800_1200_kev": Decimal("0.0"),
+            "hit_e_a_side_1200_2000_kev": Decimal("0.0"),
+            "hit_e_a_side_gt_2000_kev": Decimal("0.0"),
+            "hit_e_b_side_300_400_kev": Decimal("0.0"),
+            "hit_e_b_side_400_800_kev": Decimal("0.0"),
+            "hit_e_b_side_800_1200_kev": Decimal("0.0"),
+            "hit_e_b_side_1200_2000_kev": Decimal("0.0"),
+            "hit_e_b_side_gt_2000_kev": Decimal("0.0"),
             "hit_e_a_side_med_en": Decimal("0.0"),
-            "hit_e_a_side_high_en": Decimal("0.0"),
-            "hit_e_b_side_low_en": Decimal("0.0"),
             "hit_e_b_side_med_en": Decimal("0.0"),
-            "hit_e_b_side_high_en": Decimal("0.0"),
             "hit_h_omni_low_en": Decimal("0.0"),
             "hit_h_omni_med_en": Decimal("0.0"),
             "hit_h_a_side_high_en": Decimal("0.0"),
@@ -120,6 +127,14 @@ def test_create_dataset():
     ]
 
     dataset = create_xarray_from_records(records)
+    assert dataset.attrs["Logical_source"] == "imap_ialirt_l1_realtime"
+    assert len(dataset.attrs["Instrument_type"]) == 4
+
+    # The recorded product has the same data, only the global attributes differ.
+    recorded_dataset = create_xarray_from_records(records, "imap_ialirt_l1_recorded")
+    assert recorded_dataset.attrs["Logical_source"] == "imap_ialirt_l1_recorded"
+    recorded_dataset.attrs = dataset.attrs
+    xr.testing.assert_identical(recorded_dataset, dataset)
 
     assert (
         dataset["B_GSM_labels"].values == ["Bx (GSM)", "By (GSM)", "Bz (GSM)"]

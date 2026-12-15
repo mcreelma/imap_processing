@@ -7,6 +7,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import xarray as xr
+from imap_data_access import AncillaryFilePath
 from imap_data_access.processing_input import AncillaryInput
 
 from imap_processing.ancillary.ancillary_dataset_combiner import (
@@ -270,7 +271,7 @@ def test_glows_uv_sources_combiner(glows_ancillary_filepath):
 
 def test_glows_suspected_transients_combiner(glows_ancillary_filepath):
     file_path = (
-        glows_ancillary_filepath / "imap_glows_suspected-transients_20250923_v002.dat"
+        glows_ancillary_filepath / "imap_glows_suspected-transients_20250923_v003.dat"
     )
 
     # Test the convert_file_to_dataset method directly
@@ -280,15 +281,26 @@ def test_glows_suspected_transients_combiner(glows_ancillary_filepath):
     dataset = combiner.convert_file_to_dataset(file_path)
 
     assert dataset is not None
-    assert "l1b_unique_block_identifier" in dataset.data_vars
-    assert "histogram_mask_array" in dataset.data_vars
-    assert dataset["l1b_unique_block_identifier"].dims == ("time_block",)
+    assert "l1b_unique_block_identifier" not in dataset.data_vars
+    for var in ["repoint", "first_spin_id", "last_spin_id", "histogram_mask_array"]:
+        assert var in dataset.data_vars
+        assert dataset[var].dims == ("time_block",)
+    assert dataset.sizes["time_block"] == 4
+    np.testing.assert_array_equal(dataset["repoint"].values, [47, 47, 49, 49])
+    np.testing.assert_array_equal(
+        dataset["first_spin_id"].values, [285867, 286569, 299398, 299398]
+    )
+    np.testing.assert_array_equal(
+        dataset["last_spin_id"].values, [285874, 286569, 299398, 299406]
+    )
+    assert dataset["first_spin_id"].dtype == np.int64
+    assert all(len(mask) == 3600 for mask in dataset["histogram_mask_array"].values)
 
 
 def test_glows_exclusions_by_instr_team_combiner(glows_ancillary_filepath):
     file_path = (
         glows_ancillary_filepath
-        / "imap_glows_exclusions-by-instr-team_20250923_v002.dat"
+        / "imap_glows_exclusions-by-instr-team_20250923_v003.dat"
     )
 
     # Test the convert_file_to_dataset method directly
@@ -298,19 +310,78 @@ def test_glows_exclusions_by_instr_team_combiner(glows_ancillary_filepath):
     dataset = combiner.convert_file_to_dataset(file_path)
 
     assert dataset is not None
-    assert "l1b_unique_block_identifier" in dataset.data_vars
-    assert "histogram_mask_array" in dataset.data_vars
-    assert dataset["l1b_unique_block_identifier"].dims == ("time_block",)
+    assert "l1b_unique_block_identifier" not in dataset.data_vars
+    for var in ["repoint", "first_spin_id", "last_spin_id", "histogram_mask_array"]:
+        assert var in dataset.data_vars
+        assert dataset[var].dims == ("time_block",)
+    # Comment lines inside the data section are skipped; the duplicated entry is
+    # kept (the lookup in L1B combines duplicates).
+    assert dataset.sizes["time_block"] == 7
+    np.testing.assert_array_equal(
+        dataset["first_spin_id"].values,
+        [287582, 291702, 286569, 647734, 647734, 668207, 668207],
+    )
+    np.testing.assert_array_equal(
+        dataset["last_spin_id"].values,
+        [287589, 291709, 286569, 647734, 647742, 668214, 668214],
+    )
+    np.testing.assert_array_equal(
+        dataset["repoint"].values, [47, 48, 47, 127, 127, 131, 131]
+    )
+    assert dataset["histogram_mask_array"].values[0].count("1") == 673
 
     # Test with mocked construct_path to simulate full file path workflow
     with patch(
         "imap_data_access.AncillaryFilePath.construct_path", return_value=str(file_path)
     ):
         combiner = GlowsAncillaryCombiner(
-            ["imap_glows_exclusions-by-instr-team_20250923_v002.dat"], "20250925"
+            ["imap_glows_exclusions-by-instr-team_20250923_v003.dat"], "20250925"
         )
         assert len(combiner.timestamped_data) == 1
-        assert combiner.timestamped_data[0].version == "v002"
+        assert combiner.timestamped_data[0].version == "v003"
+        combined = combiner.combined_dataset
+        assert combined["first_spin_id"].dims == ("epoch", "first_spin_id_dim_0")
+        np.testing.assert_array_equal(
+            combined["last_spin_id"].sel(epoch=np.datetime64("2025-09-24")).values,
+            dataset["last_spin_id"].values,
+        )
+
+
+@pytest.mark.parametrize(
+    "descriptor", ["suspected-transients", "exclusions-by-instr-team"]
+)
+@pytest.mark.parametrize(
+    "bad_line",
+    [
+        # old format: timestamp identifier + mask
+        "2026-01-01T15:00:00 0101",
+        # missing repoint column
+        "287582 287589 0101",
+        # non-integer spin id
+        "47 287582 x287589 0101",
+    ],
+)
+def test_glows_spin_id_mask_files_reject_bad_lines(tmp_path, descriptor, bad_line):
+    file_path = tmp_path / f"imap_glows_{descriptor}_20250923_v001.dat"
+    file_path.write_text(
+        "# columns: repoint, first_spin_id, last_spin_id, histogram_mask_array\n"
+        f"{bad_line}\n"
+    )
+    combiner = GlowsAncillaryCombiner([], "20250925")
+    with pytest.raises(ValueError, match="repoint first_spin_id last_spin_id mask"):
+        combiner.convert_file_to_dataset(file_path)
+
+
+@pytest.mark.parametrize(
+    "descriptor", ["suspected-transients", "exclusions-by-instr-team"]
+)
+def test_glows_spin_id_mask_files_empty(tmp_path, descriptor):
+    file_path = tmp_path / f"imap_glows_{descriptor}_20250923_v001.dat"
+    file_path.write_text("# header only\n\n")
+    combiner = GlowsAncillaryCombiner([], "20250925")
+    dataset = combiner.convert_file_to_dataset(file_path)
+    assert dataset.sizes["time_block"] == 0
+    assert dataset["first_spin_id"].dtype == np.int64
 
 
 def test_glows_l2_calibration_combiner(tmp_path):
@@ -411,6 +482,127 @@ def test_glows_json_file_processing():
 
     finally:
         Path(temp_path).unlink()
+
+
+def _write_glows_mask_list(path, first_spin_ids, mask_char="1"):
+    """Write a spin-id-keyed GLOWS mask list with one 3600-bin mask per block."""
+    lines = ["# repoint first_spin_id last_spin_id histogram_mask_array"]
+    for spin_id in first_spin_ids:
+        lines.append(f"47 {spin_id} {spin_id + 7} {mask_char * 3600}")
+    path.write_text("\n".join(lines) + "\n")
+
+
+@pytest.fixture
+def glows_mask_list_files(tmp_path):
+    """
+    Two versions of a cumulative suspected-transients list.
+
+    v001 starts 2025-09-23 with no end date; v002 covers only 2026-01-10..12.
+    """
+    v1 = "imap_glows_suspected-transients_20250923_v001.dat"
+    v2 = "imap_glows_suspected-transients_20260110_20260112_v002.dat"
+    _write_glows_mask_list(tmp_path / v1, [100, 200, 300], mask_char="0")
+    _write_glows_mask_list(tmp_path / v2, [400, 500, 600], mask_char="1")
+
+    with patch.object(
+        AncillaryFilePath,
+        "construct_path",
+        autospec=True,
+        side_effect=lambda self: tmp_path / self.filename,
+    ):
+        yield [v1, v2]
+
+
+@pytest.mark.parametrize(
+    "day",
+    [
+        "2026-01-09",  # v001 only on day-1, v002 on day and day+1
+        "2026-01-11",  # v002 for the whole window
+        "2026-05-01",  # v001 only
+        "2025-09-23",  # window starts before the files: clipped to the first day
+        "2026-12-31",  # window ends after the files: clipped to the last day
+        "2027-03-01",  # window entirely after the files: only the last day
+    ],
+)
+def test_glows_date_window_matches_full_combination(glows_mask_list_files, day):
+    """A windowed combination gives the same data per day as the full one."""
+    end_date = np.datetime64("2026-12-31")
+    full = GlowsAncillaryCombiner(glows_mask_list_files, end_date).combined_dataset
+
+    day = np.datetime64(day)
+    window = (day - np.timedelta64(1, "D"), day + np.timedelta64(1, "D"))
+    windowed = GlowsAncillaryCombiner(
+        glows_mask_list_files, end_date, date_window=window
+    ).combined_dataset
+
+    assert windowed.sizes["epoch"] <= 3
+    assert windowed["epoch"].values[0] >= full["epoch"].values[0]
+    assert windowed["epoch"].values[-1] <= full["epoch"].values[-1]
+    # The lookup in L1B is .sel(epoch=..., method="nearest") for each block's day.
+    for offset in (-1, 0, 1):
+        block_day = day + np.timedelta64(offset, "D")
+        for var in ["first_spin_id", "histogram_mask_array", "input_file_version"]:
+            np.testing.assert_array_equal(
+                windowed[var].sel(epoch=block_day, method="nearest").values,
+                full[var].sel(epoch=block_day, method="nearest").values,
+            )
+
+
+def test_glows_date_window_limits_memory(glows_mask_list_files):
+    """A cumulative mask list is not copied to every day of its range."""
+    end_date = np.datetime64("2026-12-31")
+    day = np.datetime64("2026-05-01")
+    full = GlowsAncillaryCombiner(glows_mask_list_files, end_date).combined_dataset
+    windowed = GlowsAncillaryCombiner(
+        glows_mask_list_files,
+        end_date,
+        date_window=(day - np.timedelta64(1, "D"), day + np.timedelta64(1, "D")),
+    ).combined_dataset
+
+    assert full.sizes["epoch"] == 465
+    assert windowed.sizes["epoch"] == 3
+    # 3 blocks x 3600 characters x 4 bytes per day
+    assert windowed["histogram_mask_array"].nbytes == 3 * 3 * 3600 * 4
+
+
+@pytest.mark.parametrize("day", ["2025-12-31", "2026-01-05", "2026-01-10"])
+def test_glows_date_window_gap_between_files(tmp_path, day):
+    """Days in the window with no file get the same fill values as before."""
+    v1 = "imap_glows_exclusions-by-instr-team_20250923_20251231_v001.dat"
+    v2 = "imap_glows_exclusions-by-instr-team_20260110_v002.dat"
+    _write_glows_mask_list(tmp_path / v1, [100, 200], mask_char="0")
+    _write_glows_mask_list(tmp_path / v2, [300, 400], mask_char="1")
+
+    end_date = np.datetime64("2026-01-31")
+    day = np.datetime64(day)
+    window = (day - np.timedelta64(1, "D"), day + np.timedelta64(1, "D"))
+    with patch.object(
+        AncillaryFilePath,
+        "construct_path",
+        autospec=True,
+        side_effect=lambda self: tmp_path / self.filename,
+    ):
+        full = GlowsAncillaryCombiner([v1, v2], end_date).combined_dataset
+        windowed = GlowsAncillaryCombiner(
+            [v1, v2], end_date, date_window=window
+        ).combined_dataset
+
+    # The window lies inside the files' range, so all three days are built.
+    np.testing.assert_array_equal(
+        windowed["epoch"].values,
+        np.arange(
+            window[0],
+            window[1] + np.timedelta64(1, "D"),
+            dtype="datetime64[D]",
+        ),
+    )
+    for offset in (-1, 0, 1):
+        block_day = day + np.timedelta64(offset, "D")
+        for var in windowed.data_vars:
+            np.testing.assert_array_equal(
+                windowed[var].sel(epoch=block_day).values,
+                full[var].sel(epoch=block_day).values,
+            )
 
 
 def test_glows_unknown_file_type():

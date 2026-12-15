@@ -38,6 +38,11 @@ from imap_processing.spice.time import met_to_ttj2000ns, ttj2000ns_to_et
 
 logger = logging.getLogger(__name__)
 
+# np.unwrap can't recover the spin phase across a gap of half a spin
+# (~7.5 s at 4 RPM) or more. Use 5 s to leave margin for spin-rate
+# variation, and skip vectors that fall in wider gaps.
+MAX_ATTITUDE_GAP_NS = 5 * 10**9
+
 
 def get_pkt_counter(status_values: xr.DataArray) -> xr.DataArray:
     """
@@ -641,11 +646,14 @@ def process_packet(
     unique_groups = np.unique(grouped_data["group"])
     mag_data = []
     met_all = []
+    status_all = []
     mago_vectors_all = []
     mago_times_all = []
     magi_vectors_all = []
     magi_times_all = []
     incomplete_groups = []
+    gap_skipped_groups = []
+    sorted_attitude_time = np.sort(attitude_time)
 
     for group in unique_groups:
         # Get status values for each group.
@@ -700,6 +708,23 @@ def process_packet(
             updated_vector_magi, magi_calibration, offsets, is_magi=True
         )
 
+        # Find the first packet time at or after the vector's time.
+        epoch = time_data["primary_epoch"]
+        idx = np.searchsorted(sorted_attitude_time, epoch)
+        #   - sorted_attitude_time[idx] is the first packet at or after the vector.
+        #   - sorted_attitude_time[idx - 1] is the last packet before the vector.
+        #   - A vector exactly on a packet time has a known spin phase, so it
+        #   is never skipped.
+        #   - MAX_ATTITUDE_GAP_NS asks whether that spacing is more than 5 s.
+        if (
+            0 < idx < len(sorted_attitude_time)
+            and sorted_attitude_time[idx] != epoch
+            and sorted_attitude_time[idx] - sorted_attitude_time[idx - 1]
+            > MAX_ATTITUDE_GAP_NS
+        ):
+            gap_skipped_groups.append(group)
+            continue
+
         # Convert to IMAP_ECLIPMOD frame.
         mago_inertial_vector = transform_to_inertial(
             sc_spin_phase_rad.values,
@@ -722,6 +747,7 @@ def process_packet(
 
         met = grouped_data["met"][(grouped_data["group"] == group).values]
         met_all.append(met)
+        status_all.append(status_data)
         mago_times_all.append(time_data["primary_epoch"])
         mago_vectors_all.append(mago_inertial_vector)
         magi_vectors_all.append(magi_inertial_vector)
@@ -732,6 +758,13 @@ def process_packet(
             f"The following mag groups were skipped due to "
             f"missing or duplicate pkt_counter values: "
             f"{incomplete_groups}"
+        )
+
+    if gap_skipped_groups:
+        logger.info(
+            f"The following mag groups were skipped because they fall in "
+            f"an attitude gap longer than {MAX_ATTITUDE_GAP_NS / 1e9:.0f} s: "
+            f"{gap_skipped_groups}"
         )
 
     mago_corrected, magnitude = apply_gradiometry_correction(
@@ -759,6 +792,8 @@ def process_packet(
         if i == 0:
             continue
 
+        # Housekeeping from the same group as this vector.
+        status_data = status_all[i]
         mag_data.append(
             _populate_instrument_header_items(met_all[i])
             | {
